@@ -1,111 +1,56 @@
-Great! Here is the full step by step command sequence for the demo.
+agent.prompt(question) starts the Pi Core loop. The streamFn tells it to use Pi AI’s OpenAI-compatible adapter, which sends the request to your model on port 1235.
+1. Install the packages
+Use Node.js 22.19 or newer. If you’re running this inside LearnHarness with dependencies installed, skip this step.
+npm install @earendil-works/pi-agent-core@1.4.0 @earendil-works/pi-ai@1.4.0
+2. Save this as ask-pi.mjs
+import { Agent } from "@earendil-works/pi-agent-core";
+import { streamSimple } from "@earendil-works/pi-ai/api/openai-completions";
 
-**Before the demo — prep work (you do this, not the employees)**
+const apiKey = process.env.LLM_API_KEY;
 
-SSH into the DPU ARM:
-```bash
-ssh ubuntu@192.168.100.2  # your DPU ARM IP
-```
+const model = {
+  id: "qwen4-35b-a3b-gguf",
+  name: "Qwen on port 1235",
+  provider: "local",
+  api: "openai-completions",
+  baseUrl: "http://172.20.1.187:1235/v1",
+  input: ["text"],
+  reasoning: true,
+  contextWindow: 65536,
+  maxTokens: 4096,
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  compat: {
+    maxTokensField: "max_tokens",
+    thinkingFormat: "openai",
+    supportsReasoningEffort: true,
+  },
+  ...(apiKey ? {} : { headers: { Authorization: null } }),
+};
 
-Set up hugepages:
-```bash
-echo 1024 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
-```
+const agent = new Agent({
+  initialState: {
+    model,
+    systemPrompt: "You are a helpful tutor.",
+    thinkingLevel: "low",
+  },
+  streamFn: streamSimple,
+  getApiKey: () => apiKey || "local",
+});
 
-Persist it across reboots:
-```bash
-echo "vm.nr_hugepages = 1024" > /etc/sysctl.d/99-hugepages.conf
-```
+const question = process.argv.slice(2).join(" ") || "What is Ohm's law?";
+await agent.prompt(question);
 
-Start the traffic generator on the host x86 side so there is something to show dropping. From the host:
-```bash
-ping -f 192.168.1.1  # flood ping from the "attacker" IP
-```
+if (agent.state.errorMessage) throw new Error(agent.state.errorMessage);
 
-Or better with iperf:
-```bash
-iperf3 -c <target_ip> -t 3600  # continuous traffic
-```
+const reply = agent.state.messages.at(-1);
+if (reply?.role === "assistant") {
+  console.log(reply.content
+    .filter(part => part.type === "text")
+    .map(part => part.text)
+    .join(""));
+}
+3. Run it
+node ask-pi.mjs "What is Ohm's law?"
+Pi Core stores your question, calls streamSimple, and saves the assistant’s reply. Pi AI appends /chat/completions to baseUrl and sends reasoning_effort: "low", which your model accepts.
 
-Open htop on the host in a separate terminal so CPU usage is visible:
-```bash
-htop
-```
-
----
-
-**Step 1 — Launch testpmd (employees do this)**
-
-On the DPU ARM:
-```bash
-/opt/mellanox/dpdk/bin/dpdk-testpmd -- --total-num-mbufs=100000 --flow-isolate-all -i
-```
-
-Wait for it to initialize. You will see the port summary. Confirm ports are up:
-```
-testpmd> show port summary all
-```
-
-Identify which port is the host-facing representor. It will be `pf0hpf` or `pf0vf0` — note its port number, let us say it is port 1.
-
----
-
-**Step 2 — Create the firewall rule (employees do this)**
-
-```
-testpmd> flow create 1 ingress transfer pattern eth / ipv4 src is 192.168.1.100 / end actions drop / count / end
-```
-
-You should see:
-```
-Flow rule #0 created
-```
-
-That means the rule is now sitting in hardware.
-
----
-
-**Step 3 — Prove it is working**
-
-Check the hit counter:
-```
-testpmd> flow query 1 0 count
-```
-
-You will see `hits` increasing every time you run it. That number is packets being killed in hardware.
-
-Check the CPU on the host in your htop window — usage for that traffic should have dropped significantly or vanished.
-
----
-
-**Step 4 — Show it is really in hardware (the wow moment)**
-
-Open a second terminal on the DPU ARM and run:
-```bash
-git clone https://github.com/Mellanox/mlx_steering_dump
-./mlx_steering_dump/mlx_steering_dump_parser.py -p `pidof dpdk-testpmd` -f /tmp/dump
-```
-
-They will see their attacker IP in the raw hardware table output. That is the moment you say "you just programmed a silicon chip with one line of text."
-
----
-
-**Step 5 — Clean up and show the reverse**
-
-Delete the rule and watch traffic come back:
-```
-testpmd> flow destroy 1 rule 0
-```
-
-CPU usage on htop jumps back up. Hits stop counting. Everything is back to normal. That before and after is the clearest possible demonstration of what a DPU does.
-
----
-
-**One thing to confirm on your setup before the demo day:**
-
-Run this first to make sure your port numbering matches:
-```
-testpmd> show port summary all
-```
-
-Cross reference the MAC addresses and names against the table in the article to confirm which port number is your host-facing port. The flow rule has to go on the right port or it simply will not match any traffic.
+I verified the request and reply handling with a mocked model response. Run it from a machine that can reach 172.20.1.187:1235.
