@@ -1,5 +1,86 @@
-Note: several aliases intentionally share one address (bit-packed control
-words, e.g. MIX_EN/MIX_AUTO_CAL/MIX_SELECT, PIx_PAUSE_P/I/D, and module-level
-names like PI_SEL/OUT_SEL). This is not a bug. get_register_info reports them as
-`aliases_sharing_address`; set_parameter refuses whole-register writes to them.
-Use the per-field alias (e.g. MIX_SELECT[2]) via set_signal_path.
+#!/usr/bin/env python3
+"""Say "Hi" through the opencode CLI, using a local LM Studio server.
+
+Usage:
+    python3 opencode_hi.py
+    LMSTUDIO_URL=http://192.168.1.50:1234/v1 LMSTUDIO_MODEL=google/gemma-3-12b python3 opencode_hi.py
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import urllib.request
+from pathlib import Path
+
+# ---- settings (override with environment variables) ------------------------
+BASE_URL = os.environ.get("LMSTUDIO_URL", "http://127.0.0.1:1234/v1").rstrip("/")
+MODEL_ID = os.environ.get("LMSTUDIO_MODEL", "")          # empty = first loaded model
+OPENCODE = shutil.which("opencode") or str(Path.home() / ".opencode/bin/opencode")
+PROVIDER = "lmstudio"
+TIMEOUT_S = 300
+
+
+def first_model(base_url: str) -> str:
+    """Ask LM Studio which models it serves; return the first id."""
+    req = urllib.request.Request(f"{base_url}/models")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # no proxy
+    with opener.open(req, timeout=10) as r:
+        data = json.load(r)
+    ids = [m["id"] for m in data.get("data", [])]
+    if not ids:
+        raise RuntimeError(f"No models loaded in LM Studio at {base_url}")
+    return ids[0]
+
+
+def make_config(base_url: str, model_id: str) -> str:
+    """Write a throwaway opencode config that points only at LM Studio."""
+    cfg = {
+        "$schema": "https://opencode.ai/config.json",
+        "provider": {
+            PROVIDER: {
+                "npm": "@ai-sdk/openai-compatible",
+                "name": "LM Studio (local)",
+                "options": {"baseURL": base_url, "timeout": TIMEOUT_S * 1000},
+                "models": {model_id: {"name": model_id}},
+            }
+        },
+        "model": f"{PROVIDER}/{model_id}",
+    }
+    fd, path = tempfile.mkstemp(prefix="opencode_", suffix=".json")
+    with os.fdopen(fd, "w") as f:
+        json.dump(cfg, f, indent=2)
+    return path
+
+
+def run(prompt: str) -> str:
+    model_id = MODEL_ID or first_model(BASE_URL)
+    cfg_path = make_config(BASE_URL, model_id)
+
+    env = os.environ.copy()
+    env["OPENCODE_CONFIG"] = cfg_path
+    for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+              "http_proxy", "https_proxy", "all_proxy"):
+        env.pop(k, None)                     # local server: never via a proxy
+    env["NO_PROXY"] = env["no_proxy"] = "localhost,127.0.0.1"
+
+    try:
+        p = subprocess.run(
+            [OPENCODE, "run", "--model", f"{PROVIDER}/{model_id}", prompt],
+            stdin=subprocess.DEVNULL,        # opencode won't wait on stdin
+            capture_output=True, text=True,
+            timeout=TIMEOUT_S, env=env,
+            cwd=tempfile.gettempdir(),       # no project opencode.json interferes
+        )
+    finally:
+        os.remove(cfg_path)
+
+    clean = lambda s: re.sub(r"\x1b\[[0-9;]*m", "", s).strip()
+    if p.returncode != 0:
+        raise RuntimeError(f"opencode failed ({p.returncode}):\n{clean(p.stderr)}")
+    return clean(p.stdout)
+
+
+if __name__ == "__main__":
+    print(run("Say Hi"))
