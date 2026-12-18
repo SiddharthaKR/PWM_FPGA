@@ -1,86 +1,60 @@
-#!/usr/bin/env python3
-"""Say "Hi" through the opencode CLI, using a local LM Studio server.
+## Essential
 
-Usage:
-    python3 opencode_hi.py
-    LMSTUDIO_URL=http://192.168.1.50:1234/v1 LMSTUDIO_MODEL=google/gemma-3-12b python3 opencode_hi.py
-"""
-import json
-import os
-import re
-import shutil
-import subprocess
-import tempfile
-import urllib.request
-from pathlib import Path
+| # | Check | How to check | Why it's needed |
+|---|---|---|---|
+| 1 | Local model + tool calling | Add the vLLM provider in `opencode.json` and ask "list files using a tool" | If gemma can't call tools reliably, the agent can't do anything |
+| 2 | Custom tool | Wrap `fpga.py` in `.opencode/tools/fpga.ts` and ask "report WNS" | The agent must reach Vivado and the board through your own tools |
+| 3 | Permissions | Deny `bash` except `vivado -mode batch*`, then ask it to run `ls` → it should be refused | Stops random shell commands on the lab server |
+| 4 | Plugin hooks | `tool.execute.before` blocks `write_reg` when WNS < 0. Force a failing design and try it | A safety gate on real hardware |
+| 5 | Custom agent + subagent | Add an "fpga" primary agent and a "timing-review" read-only subagent, then check that it delegates | Separates roles and keeps the main context clean |
+| 6 | Headless run | `opencode run --format json "..."` → parse the output with the bench script | Needed for automation, benchmarking and CI |
 
-# ---- settings (override with environment variables) ------------------------
-BASE_URL = os.environ.get("LMSTUDIO_URL", "http://127.0.0.1:1234/v1").rstrip("/")
-MODEL_ID = os.environ.get("LMSTUDIO_MODEL", "")          # empty = first loaded model
-OPENCODE = shutil.which("opencode") or str(Path.home() / ".opencode/bin/opencode")
-PROVIDER = "lmstudio"
-TIMEOUT_S = 300
+## Agent behaviour
 
+| # | Check | How to check | Why it's needed |
+|---|---|---|---|
+| 7 | Custom commands | Create `commands/synth.md` and run `/synth` | One-word repeatable flows |
+| 8 | Skills | Add `skills/vivado-tcl/SKILL.md`, then ask a TCL question vs a non-TCL one | Domain knowledge loads only when needed, which saves context |
+| 9 | Instructions | Put an RTL rule in `AGENTS.md` (e.g. "use nonblocking in always_ff") and check that edits follow it | Enforces your coding conventions |
+| 10 | Plan mode | Switch to plan mode and ask for a fix → it should make no file edits | Review before touching RTL |
+| 11 | Per-agent model | Give the subagent a smaller model and check in the logs which model answered | Speed and cost balance |
+| 12 | Steps limit | Set a max-steps limit and give it an impossible task → it should stop | Prevents endless synthesis loops |
 
-def first_model(base_url: str) -> str:
-    """Ask LM Studio which models it serves; return the first id."""
-    req = urllib.request.Request(f"{base_url}/models")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # no proxy
-    with opener.open(req, timeout=10) as r:
-        data = json.load(r)
-    ids = [m["id"] for m in data.get("data", [])]
-    if not ids:
-        raise RuntimeError(f"No models loaded in LM Studio at {base_url}")
-    return ids[0]
+## Plugins and extension depth
 
+| # | Check | How to check | Why it's needed |
+|---|---|---|---|
+| 13 | Prompt/state injection | A plugin adds "board: loaded, bitstream v3" to each request. Ask "what's loaded?" | The agent always knows the real hardware state |
+| 14 | Event hooks | Log session start and end to a file, or send a Telegram notification | Audit trail and alerts |
+| 15 | Tool return format | Return the same data as JSON and as text, then compare the accuracy of the answers | Shows which format gemma understands best |
+| 16 | Packaging | Install the plugin on .157 from npm or a folder | Reuse across servers and users |
 
-def make_config(base_url: str, model_id: str) -> str:
-    """Write a throwaway opencode config that points only at LM Studio."""
-    cfg = {
-        "$schema": "https://opencode.ai/config.json",
-        "provider": {
-            PROVIDER: {
-                "npm": "@ai-sdk/openai-compatible",
-                "name": "LM Studio (local)",
-                "options": {"baseURL": base_url, "timeout": TIMEOUT_S * 1000},
-                "models": {model_id: {"name": model_id}},
-            }
-        },
-        "model": f"{PROVIDER}/{model_id}",
-    }
-    fd, path = tempfile.mkstemp(prefix="opencode_", suffix=".json")
-    with os.fdopen(fd, "w") as f:
-        json.dump(cfg, f, indent=2)
-    return path
+## Context and sessions
 
+| # | Check | How to check | Why it's needed |
+|---|---|---|---|
+| 17 | Compaction | Run a long session with 5+ synth runs, then ask "what was WNS in run 1?" | Long debug sessions must not forget earlier results |
+| 18 | Resume / export | `--continue` after exiting, and export the session | Continue work and review what the agent did |
+| 19 | Output truncation | Feed it a 50k-line log and check what reaches the model | Huge Vivado logs can overflow the context |
 
-def run(prompt: str) -> str:
-    model_id = MODEL_ID or first_model(BASE_URL)
-    cfg_path = make_config(BASE_URL, model_id)
+## Integration
 
-    env = os.environ.copy()
-    env["OPENCODE_CONFIG"] = cfg_path
-    for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
-              "http_proxy", "https_proxy", "all_proxy"):
-        env.pop(k, None)                     # local server: never via a proxy
-    env["NO_PROXY"] = env["no_proxy"] = "localhost,127.0.0.1"
+| # | Check | How to check | Why it's needed |
+|---|---|---|---|
+| 20 | Server mode | `opencode serve` → send a prompt with `curl` | SharpRPL or a web UI can drive the agent |
+| 21 | SDK | Create a session and send a prompt from a Python or TS script | Programmatic control for the bench and CI |
+| 22 | LSP | Configure verible or svls, insert a syntax error, and see whether the agent notices | Catches RTL errors before a slow synthesis run |
+| 23 | Remote MCP | Connect to an MCP server running on another lab machine | One agent controls several servers or boards |
 
-    try:
-        p = subprocess.run(
-            [OPENCODE, "run", "--model", f"{PROVIDER}/{model_id}", prompt],
-            stdin=subprocess.DEVNULL,        # opencode won't wait on stdin
-            capture_output=True, text=True,
-            timeout=TIMEOUT_S, env=env,
-            cwd=tempfile.gettempdir(),       # no project opencode.json interferes
-        )
-    finally:
-        os.remove(cfg_path)
+## Operations
 
-    clean = lambda s: re.sub(r"\x1b\[[0-9;]*m", "", s).strip()
-    if p.returncode != 0:
-        raise RuntimeError(f"opencode failed ({p.returncode}):\n{clean(p.stderr)}")
-    return clean(p.stdout)
+| # | Check | How to check | Why it's needed |
+|---|---|---|---|
+| 24 | Multi-user config | Set a rule in `/etc/opencode` and a different one in the project, and see which wins | A shared server needs predictable policies |
+| 25 | Offline | Disconnect the network or watch traffic with `tcpdump`, using `share: disabled` and `update: disable` | Corporate on-prem use: nothing should leave the network |
+| 26 | Undo | Let it edit RTL, then revert, and check `git diff` | Recover safely from bad edits |
+| 27 | Concurrency | Two sessions synthesizing the same project at the same time | Vivado lock and file conflicts on a shared server |
 
+**Order to test:** 1 → 4 → 6 → 13 → 20 → 25 → 17. If 1, 4 and 6 fail, stop there.
 
-if __name__ == "__main__":
-    print(run("Say Hi"))
+Want this as a checklist sheet you can tick off, with a results column?
